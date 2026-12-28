@@ -226,6 +226,24 @@ func GetLoadbalancerByID(ctx context.Context, client *gophercloud.ServiceClient,
 	return lb, nil
 }
 
+// GetLoadBalancerVIPSecurityGroupIDs returns the custom security groups set on
+// the load balancer's VIP port (vip_sg_ids). Octavia refuses allowed_cidrs on
+// the listeners of such a load balancer: access is controlled by those groups.
+func GetLoadBalancerVIPSecurityGroupIDs(ctx context.Context, client *gophercloud.ServiceClient, lbID string) ([]string, error) {
+	mc := metrics.NewMetricContext("loadbalancer", "get")
+	var body struct {
+		LoadBalancer struct {
+			VipSgIDs []string `json:"vip_sg_ids"`
+		} `json:"loadbalancer"`
+	}
+	err := loadbalancers.Get(ctx, client, lbID).ExtractInto(&body)
+	if mc.ObserveRequest(err) != nil {
+		return nil, err
+	}
+
+	return body.LoadBalancer.VipSgIDs, nil
+}
+
 // GetLoadbalancerByName retrieves loadbalancer object
 func GetLoadbalancerByName(ctx context.Context, client *gophercloud.ServiceClient, name string) (*loadbalancers.LoadBalancer, error) {
 	opts := loadbalancers.ListOpts{

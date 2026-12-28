@@ -133,6 +133,7 @@ type serviceConfig struct {
 	timeoutMemberData           int
 	timeoutTCPInspect           int
 	allowedCIDR                 []string
+	vipSecurityGroups           bool
 	enableMonitor               bool
 	flavorID                    string
 	availabilityZone            string
@@ -1151,7 +1152,7 @@ func (lbaas *LbaasV2) ensureOctaviaListener(ctx context.Context, lbID string, na
 				listenerChanged = true
 			}
 		}
-		if openstackutil.IsOctaviaFeatureSupported(ctx, lbaas.lb, openstackutil.OctaviaFeatureVIPACL, lbaas.opts.LBProvider) {
+		if !svcConf.vipSecurityGroups && openstackutil.IsOctaviaFeatureSupported(ctx, lbaas.lb, openstackutil.OctaviaFeatureVIPACL, lbaas.opts.LBProvider) {
 			if !cpoutil.StringListEqual(svcConf.allowedCIDR, listener.AllowedCIDRs) {
 				updateOpts.AllowedCIDRs = &svcConf.allowedCIDR
 				listenerChanged = true
@@ -1611,6 +1612,48 @@ func (lbaas *LbaasV2) makeSvcConf(ctx context.Context, serviceName string, servi
 	return nil
 }
 
+// skipAllowedCIDRsForVIPSecurityGroups leaves the listeners' allowed_cidrs
+// alone when the load balancer's VIP has custom security groups. Octavia
+// refuses allowed_cidrs on such a load balancer ("Allowed CIDRs are not
+// allowed when using custom VIP Security Groups"), on create and on update,
+// and a refused listener stops the whole Service from reconciling.
+func (lbaas *LbaasV2) skipAllowedCIDRsForVIPSecurityGroups(ctx context.Context, service *corev1.Service, lbID string, svcConf *serviceConfig) error {
+	sgIDs, err := openstackutil.GetLoadBalancerVIPSecurityGroupIDs(ctx, lbaas.lb, lbID)
+	if err != nil {
+		return fmt.Errorf("failed to get VIP security groups of load balancer %s: %v", lbID, err)
+	}
+	if !applyVIPSecurityGroups(svcConf, sgIDs) || !hasLoadBalancerSourceRanges(service) {
+		return nil
+	}
+
+	serviceName := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	msg := "LoadBalancerSourceRanges are ignored for Service %s because load balancer %s has custom VIP security groups; set the access rules in those groups"
+	lbaas.eventRecorder.Eventf(service, corev1.EventTypeWarning, eventLBSourceRangesIgnored, msg, serviceName, lbID)
+	klog.Warningf(msg, serviceName, lbID)
+	return nil
+}
+
+// applyVIPSecurityGroups records custom VIP security groups on svcConf and
+// clears the allowed CIDRs, so no listener asks Octavia for them. It reports
+// whether there were any.
+func applyVIPSecurityGroups(svcConf *serviceConfig, sgIDs []string) bool {
+	if len(sgIDs) == 0 {
+		return false
+	}
+	svcConf.vipSecurityGroups = true
+	svcConf.allowedCIDR = nil
+	return true
+}
+
+// hasLoadBalancerSourceRanges reports whether the Service asks for source
+// ranges itself, rather than getting the default that admits everyone.
+func hasLoadBalancerSourceRanges(service *corev1.Service) bool {
+	if len(service.Spec.LoadBalancerSourceRanges) > 0 {
+		return true
+	}
+	return strings.TrimSpace(service.Annotations[corev1.AnnotationLoadBalancerSourceRangesKey]) != ""
+}
+
 // checkListenerPorts checks if there is conflict for ports.
 func (lbaas *LbaasV2) checkListenerPorts(service *corev1.Service, curListenerMapping map[listenerKey]*listeners.Listener, isLBOwner bool, lbName string) error {
 	for _, svcPort := range service.Spec.Ports {
@@ -1766,6 +1809,12 @@ func (lbaas *LbaasV2) ensureOctaviaLoadBalancer(ctx context.Context, clusterName
 	loadbalancer.Listeners, err = openstackutil.GetListenersByLoadBalancerID(ctx, lbaas.lb, loadbalancer.ID)
 	if err != nil {
 		return nil, err
+	}
+
+	if len(svcConf.allowedCIDR) > 0 {
+		if err := lbaas.skipAllowedCIDRsForVIPSecurityGroups(ctx, service, loadbalancer.ID, svcConf); err != nil {
+			return nil, err
+		}
 	}
 
 	klog.V(4).InfoS("Load balancer ensured", "lbID", loadbalancer.ID, "isLBOwner", isLBOwner, "createNewLB", createNewLB)
